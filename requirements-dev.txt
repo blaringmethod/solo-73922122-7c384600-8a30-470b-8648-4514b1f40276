@@ -1,0 +1,4 @@
+# 测试依赖（运行 tests/ 时使用，容器运行本身不需要）
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
