@@ -68,6 +68,32 @@ class ReportIn(BaseModel):
     statuses: List[FrameStatus]
 
 
+class BackfillCellIn(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    value: int
+
+    @field_validator("value")
+    @classmethod
+    def _check_value(cls, v: int) -> int:
+        if v not in (0, 1):
+            raise ValueError("格值只能是 0 或 1")
+        return v
+
+
+class BackfillIn(BaseModel):
+    """一批补录读数：巡查时抄下的若干格位黑白值。"""
+
+    cells: List[BackfillCellIn] = Field(min_length=1)
+
+
+class BackfillOut(BaseModel):
+    id: int
+    order_no: str
+    cells: List[CellValue]
+    created_at: str
+
+
 class ReportOut(BaseModel):
     statuses: List[FrameStatus]
     created_at: str
@@ -82,6 +108,7 @@ class OrderOut(BaseModel):
     total_cells: int
     rectangles: List[FrameOut]
     report: Optional[ReportOut] = None
+    backfills: List[BackfillOut] = []
     created_at: str
     reported_at: Optional[str] = None
 
@@ -94,6 +121,13 @@ class ScreenOut(BaseModel):
     possible: Optional[List[List[List[int]]]] = None
     known_grid: Optional[List[List[bool]]] = None
     current_order_no: Optional[str] = None
+
+
+class BackfillAcceptedOut(BaseModel):
+    """补录成功：入账的读数批次 + 校正后的当前屏面。"""
+
+    backfill: BackfillOut
+    screen: ScreenOut
 
 
 FrameOut.model_rebuild()

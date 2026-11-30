@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""端到端演示：登记 -> 换图开单 -> 中断回报 -> 重报被拒 -> 不明格 -> 补刷 -> 对账。
+"""端到端演示：登记 -> 换图开单 -> 中断回报 -> 重报被拒 -> 不明格 -> 补刷 -> 对账
+-> 补录巡查读数 -> 历史重放校正屏面 -> 补录影响换图。
 
 用法: python3 scripts/demo.py [BASE_URL]
 """
@@ -93,4 +94,49 @@ for o in orders:
     rep = o["report"]["statuses"] if o["report"] else None
     print(f"{o['order_no']} {o['status']:8s} frames={len(o['rectangles'])} "
           f"cells={o['total_cells']} report={rep}")
+
+# ---------------------------------------------------------------- 第二幕：补录
+print("\n" + "=" * 60 + "\n第二幕：展务员巡查补录\n" + "=" * 60)
+
+target2 = bitmap([(0, 0, 1), (7, 7, 1), (3, 3, 1)])
+status, order4 = call("POST", "/orders", {"width": W, "height": H, "bitmap": target2})
+show("15. 换图开单：中央 (3,3) 变 1", status, order4)
+ono4 = order4["order_no"]
+show("16. 回报 unknown：(3,3) 刷没刷成不明", *call(
+    "POST", f"/orders/{ono4}/report", {"statuses": ["unknown"]}))
+
+status, order5 = call("POST", "/orders", {"width": W, "height": H, "bitmap": target2})
+ono5 = order5["order_no"]
+show("17. 补刷开单后回报 not_brushed：(3,3) 仍不明", *call(
+    "POST", f"/orders/{ono5}/report", {"statuses": ["not_brushed"]}))
+
+# 补录前：目标图要求 (3,3)=0，不明格必须开单刷
+status, order6 = call("POST", "/orders", {"width": W, "height": H, "bitmap": target})
+show("18. 【补录前】目标 (3,3)=0：不明格被强制纳入工单", status, order6, limit=300)
+ono6 = order6["order_no"]
+call("POST", f"/orders/{ono6}/report", {"statuses": ["unknown"]})
+
+# 展务员在 WO-0004 结单后、下次刷新前抄下 (3,3)=0，回值班室补录
+status, bf = call("POST", f"/orders/{ono4}/backfill",
+                  {"cells": [{"row": 3, "col": 3, "value": 0}]})
+show("19. 补录：按 WO-0004 提交 (3,3)=0（读数+校正后屏面一起入账）", status, bf, limit=560)
+assert status == 201 and bf["screen"]["possible"][3][3] == [0]
+
+status, conflict = call("POST", f"/orders/{ono4}/backfill",
+                        {"cells": [{"row": 0, "col": 0, "value": 0}]})
+show("20. 冲突演示：(0,0) 在 WO-0004 结单后确定为 1，补 0 整批退回", status, conflict)
+assert status == 409 and conflict["detail"]["conflicts"][0]["order_no"] == ono4
+
+status, no_change = call("POST", "/orders", {"width": W, "height": H, "bitmap": target})
+show("21. 【补录后】同一目标图：屏面已确定，无需刷新不开单", status, no_change, limit=300)
+assert status == 200 and no_change["created"] is False
+
+_, backfills = call("GET", "/backfills")
+print("\n== 22. 补录台账 ==")
+for b in backfills:
+    cells = ", ".join(f"({c['row']},{c['col']})={c['value']}" for c in b["cells"])
+    print(f"#{b['id']} 锚定 {b['order_no']}  cells: {cells}  @ {b['created_at']}")
+_, detail = call("GET", f"/orders/{ono4}")
+print(f"\n== 23. 工单 {ono4} 详情内嵌补录批次 ==\n"
+      + json.dumps(detail["backfills"], ensure_ascii=False, indent=2))
 print("\n演示完成。")

@@ -11,6 +11,9 @@ from fastapi.responses import JSONResponse
 from . import service
 from .db import init_db
 from .schemas import (
+    BackfillAcceptedOut,
+    BackfillIn,
+    BackfillOut,
     OrderOut,
     RegisterScreenIn,
     ReportIn,
@@ -27,10 +30,11 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="展馆电子纸屏刷工单 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "登记不超过 32×32 的黑白格图作为初始画面；换图时生成至多两个互不重叠"
-        "矩形的刷新工单，使刷总格数最少；支持中断回报与结果不明的不确定性记账。"
+        "矩形的刷新工单，使刷总格数最少；支持中断回报与结果不明的不确定性记账；"
+        "支持展务员事后按已结工单号补录巡查读数，重放历史校正当前屏面。"
     ),
     lifespan=lifespan,
 )
@@ -95,3 +99,23 @@ def report_order(order_no: str, body: ReportIn) -> Any:
     - 回报后工单结单；重报已结旧单返回 409，屏面记录不变。
     """
     return service.report_order(order_no, body.statuses)
+
+
+@app.post("/orders/{order_no}/backfill", response_model=BackfillAcceptedOut, status_code=201)
+def backfill_order(order_no: str, body: BackfillIn) -> Any:
+    """补录巡查读数：按巡查时的已结工单号，提交一批格位与黑白值。
+
+    - 工单须已结单；读数须符合该单结单后的可能值，同批读数也须互相相符；
+    - 读数落入历史锚点后，按原逐框回报规则重放后续事件：已刷的格照单覆盖，
+      不明格并集，未刷格保持；不得与已入账的后续补录批次矛盾；
+    - 任一格有矛盾：返回 409 及冲突单号与格位，整批退回，屏面记录不变；
+    - 成功：读数与校正后的当前屏面一起入账（201）。
+    """
+    cells = [(c.row, c.col, c.value) for c in body.cells]
+    return service.backfill_order(order_no, cells)
+
+
+@app.get("/backfills", response_model=list[BackfillOut])
+def list_backfills() -> Any:
+    """补录台账：全部已入账的读数批次（按落库先后）。"""
+    return service.list_backfills()

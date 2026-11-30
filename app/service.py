@@ -1,4 +1,4 @@
-"""业务逻辑：登记、换图开单、回报入账。"""
+"""业务逻辑：登记、换图开单、回报入账、补录入账。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import sqlite3
 import struct
 import threading
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .db import session
+from .db import _BASE_MASK_KEY, _BASE_ORDER_KEY, session
 from .planner import Rect, plan_rectangles
 
 # 格值 -> 掩码位
@@ -19,7 +19,7 @@ _lock = threading.RLock()
 
 
 class ServiceError(Exception):
-    def __init__(self, status_code: int, detail: str):
+    def __init__(self, status_code: int, detail: Any):
         self.status_code = status_code
         self.detail = detail
         super().__init__(detail)
@@ -68,6 +68,14 @@ def register_screen(width: int, height: int, bitmap: List[List[int]]) -> dict:
             "INSERT INTO screens (id, width, height, mask, current_order_id, created_at, updated_at)"
             " VALUES (1, ?, ?, ?, NULL, ?, ?)",
             (width, height, bytes(mask), ts, ts),
+        )
+        # 新库补录基线：自登记屏面起，全部已结工单都可作为补录锚点
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, '0')", (_BASE_ORDER_KEY,)
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            (_BASE_MASK_KEY, bytes(mask).hex()),
         )
         return get_screen_state(conn)
 
@@ -147,6 +155,13 @@ def _order_to_dict(conn: sqlite3.Connection, order: sqlite3.Row) -> dict:
     ).fetchone()
     if rep is not None:
         report = {"statuses": json.loads(rep["statuses"]), "created_at": rep["created_at"]}
+    backfills = [
+        _backfill_row_to_dict(b, order["order_no"])
+        for b in conn.execute(
+            "SELECT * FROM backfills WHERE anchor_order_id = ? ORDER BY id",
+            (order["id"],),
+        ).fetchall()
+    ]
     return {
         "order_no": order["order_no"],
         "status": order["status"],
@@ -156,8 +171,20 @@ def _order_to_dict(conn: sqlite3.Connection, order: sqlite3.Row) -> dict:
         "total_cells": total,
         "rectangles": rectangles,
         "report": report,
+        "backfills": backfills,
         "created_at": order["created_at"],
         "reported_at": order["reported_at"],
+    }
+
+
+def _backfill_row_to_dict(row: sqlite3.Row, order_no: str) -> dict:
+    return {
+        "id": row["id"],
+        "order_no": order_no,
+        "cells": [
+            {"row": r, "col": c, "value": v} for r, c, v in _decode_cells(row["cells"])
+        ],
+        "created_at": row["created_at"],
     }
 
 
@@ -314,3 +341,175 @@ def report_order(order_no: str, statuses: List[str]) -> dict:
         return _order_to_dict(
             conn, _get_order_by_no(conn, order_no)  # type: ignore[arg-type]
         )
+
+
+# ---------------------------------------------------------------- 补录
+def _backfill_baseline(conn: sqlite3.Connection) -> Tuple[int, bytes]:
+    """补录基线：(可补录的最早锚点工单 id, 基线屏面掩码)。
+
+    新库在登记时写入；旧库在启动迁移时写入。若仍缺失（异常路径），
+    按旧库规则就地补齐：以当前屏面为起点、当时最后一张已结单为最早锚点。
+    """
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (_BASE_ORDER_KEY,)
+    ).fetchone()
+    if row is not None:
+        mask_hex = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (_BASE_MASK_KEY,)
+        ).fetchone()["value"]
+        return int(row["value"]), bytes.fromhex(mask_hex)
+    screen = _get_screen(conn)
+    assert screen is not None
+    k = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS k FROM orders WHERE status = 'reported'"
+    ).fetchone()["k"]
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?)", (_BASE_ORDER_KEY, str(k))
+    )
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?)", (_BASE_MASK_KEY, screen["mask"].hex())
+    )
+    return int(k), screen["mask"]
+
+
+def _replay_mask(
+    conn: sqlite3.Connection,
+    extra: Optional[Tuple[int, str, List[Tuple[int, int, int]]]] = None,
+) -> Tuple[bytes, List[Dict[str, Any]]]:
+    """从补录基线重放全部已落库事件，返回 (重放后的屏面掩码, 冲突列表)。
+
+    事件顺序：基线屏面 -> 逐张工单（结单回报，再施加锚在该单的补录批次，
+    同锚点批次按落库先后）。extra 为试算的待录批次 (锚点工单 id, 单号, 读数)，
+    排在其锚点已落库批次之后。回报按原逐框规则施加（brushed 照单覆盖 /
+    not_brushed 保持 / unknown 并集），不会产生矛盾；补录读数要求落在当时
+    可能值集合内，否则记一条冲突（不中断，收集全部冲突）。
+    """
+    base_id, base_mask = _backfill_baseline(conn)
+    screen = _get_screen(conn)
+    assert screen is not None
+    w = screen["width"]
+    mask = bytearray(base_mask)
+    conflicts: List[Dict[str, Any]] = []
+
+    def apply_readings(cells: List[Tuple[int, int, int]], order_no: str) -> None:
+        for r, c, v in cells:
+            i = _idx(r, c, w)
+            if mask[i] & BIT[v]:
+                mask[i] = BIT[v]  # 目击读数：该格在当时确定为所读值
+            else:
+                conflicts.append(
+                    {
+                        "order_no": order_no,
+                        "row": r,
+                        "col": c,
+                        "value": v,
+                        "possible": [x for x in (0, 1) if mask[i] & BIT[x]],
+                    }
+                )
+
+    bf_by_anchor: Dict[int, List[sqlite3.Row]] = {}
+    for b in conn.execute(
+        "SELECT b.*, o.order_no AS order_no FROM backfills b"
+        " JOIN orders o ON o.id = b.anchor_order_id ORDER BY b.id"
+    ).fetchall():
+        bf_by_anchor.setdefault(b["anchor_order_id"], []).append(b)
+
+    def apply_anchor(anchor_id: int) -> None:
+        for b in bf_by_anchor.get(anchor_id, []):
+            apply_readings(_decode_cells(b["cells"]), b["order_no"])
+        if extra is not None and extra[0] == anchor_id:
+            apply_readings(extra[2], extra[1])
+
+    apply_anchor(base_id)  # 基线工单（旧库升级时最后一张已结单）锚点上的批次
+    orders = conn.execute(
+        "SELECT * FROM orders WHERE id > ? ORDER BY id", (base_id,)
+    ).fetchall()
+    for o in orders:
+        if o["status"] == "reported":
+            rep = conn.execute(
+                "SELECT statuses FROM reports WHERE order_id = ?", (o["id"],)
+            ).fetchone()
+            statuses = json.loads(rep["statuses"])
+            rect_rows = conn.execute(
+                "SELECT * FROM rects WHERE order_id = ? ORDER BY frame_index", (o["id"],)
+            ).fetchall()
+            for rr, status in zip(rect_rows, statuses):
+                if status == "not_brushed":
+                    continue
+                for r, c, v in _decode_cells(rr["cells"]):
+                    i = _idx(r, c, w)
+                    if status == "brushed":
+                        mask[i] = BIT[v]  # 已刷的格照单覆盖
+                    else:
+                        mask[i] = mask[i] | BIT[v]  # unknown：并集
+        apply_anchor(o["id"])
+    return bytes(mask), conflicts
+
+
+def backfill_order(order_no: str, cells: List[Tuple[int, int, int]]) -> dict:
+    """补录：按巡查时的已结工单号，提交一批格位与黑白读数。
+
+    读数插入该单结单后的历史锚点，重放后续事件校正当前屏面；
+    任一格矛盾则整批退回（409 + 冲突单号与格位），成功则读数与
+    校正后的当前屏面同事务入账。
+    """
+    with _lock, session() as conn:
+        screen = _get_screen(conn)
+        if screen is None:
+            raise ServiceError(409, "电子纸屏尚未登记，无法补录")
+        order = _get_order_by_no(conn, order_no)
+        if order is None:
+            raise ServiceError(404, f"工单 {order_no} 不存在")
+        if order["status"] != "reported":
+            raise ServiceError(409, f"工单 {order_no} 尚未结单，补录只能对应已结工单")
+        base_id, _ = _backfill_baseline(conn)
+        if order["id"] < base_id:
+            base_no = conn.execute(
+                "SELECT order_no FROM orders WHERE id = ?", (base_id,)
+            ).fetchone()["order_no"]
+            raise ServiceError(
+                422,
+                f"旧库以升级时屏面为起点，只收 {base_no} 及之后结单工单的读数，"
+                f"{order_no} 早于该起点",
+            )
+        w, h = screen["width"], screen["height"]
+        for r, c, _v in cells:
+            if not (0 <= r < h and 0 <= c < w):
+                raise ServiceError(422, f"格位 ({r},{c}) 超出屏面 {w}x{h} 范围")
+
+        new_mask, conflicts = _replay_mask(conn, extra=(order["id"], order_no, cells))
+        if conflicts:
+            raise ServiceError(
+                409,
+                {
+                    "message": "补录读数与已入账记录矛盾，整批退回",
+                    "conflicts": conflicts,
+                },
+            )
+
+        ts = _now()
+        cur = conn.execute(
+            "INSERT INTO backfills (anchor_order_id, cells, created_at) VALUES (?, ?, ?)",
+            (order["id"], _encode_cells(cells), ts),
+        )
+        conn.execute(
+            "UPDATE screens SET mask = ?, updated_at = ? WHERE id = 1", (new_mask, ts)
+        )
+        return {
+            "backfill": {
+                "id": cur.lastrowid,
+                "order_no": order_no,
+                "cells": [{"row": r, "col": c, "value": v} for r, c, v in cells],
+                "created_at": ts,
+            },
+            "screen": _screen_state(conn),
+        }
+
+
+def list_backfills() -> List[dict]:
+    with session() as conn:
+        rows = conn.execute(
+            "SELECT b.*, o.order_no AS order_no FROM backfills b"
+            " JOIN orders o ON o.id = b.anchor_order_id ORDER BY b.id"
+        ).fetchall()
+        return [_backfill_row_to_dict(b, b["order_no"]) for b in rows]
